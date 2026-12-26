@@ -717,22 +717,65 @@ def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per
 
 
 def rls_gaps(root: Path, files: list[Path], texts: dict[Path, str]) -> list[str]:
-    created, enabled = {}, set()
-    norm = lambda t: t.replace('"', "").split(".")[-1].lower()  # noqa: E731
-    for p in files:
-        if p.suffix.lower() != ".sql":
-            continue
-        text = texts.get(p, "")
-        rel = p.relative_to(root).as_posix()
-        for m in re.finditer(r"create\s+table\s+(?:if\s+not\s+exists\s+)?([\w\".]+)", text, re.I):
-            name = m.group(1)
-            schema = name.replace('"', "").split(".")[0].lower() if "." in name else "public"
-            if schema in ("public",):
-                lineno = text[: m.start()].count("\n") + 1
-                created.setdefault(norm(name), f"{rel}:{lineno}")
-        for m in re.finditer(r"alter\s+table\s+(?:only\s+)?(?:if\s+exists\s+)?([\w\".]+)\s+enable\s+row\s+level\s+security", text, re.I):
-            enabled.add(norm(m.group(1)))
-    return [f"{t} (created at {loc})" for t, loc in sorted(created.items()) if t not in enabled]
+    # Track (schema, table) so enabling RLS on private.items can never
+    # satisfy public.items; unqualified names default to public.
+    created: dict[tuple[str, str], str] = {}
+    enabled: set[tuple[str, str]] = set()
+    ident = r'(?:"[^"]+"|[\w$]+)'
+    name = rf"{ident}(?:\s*\.\s*{ident})?"
+    event = re.compile(
+        rf"\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?(?P<created>{name})"
+        rf"|\balter\s+table\s+(?:only\s+)?(?:if\s+exists\s+)?(?P<altered>{name})"
+        rf"\s+(?P<action>enable|disable)\s+row\s+level\s+security\b"
+        rf"|\bdrop\s+table\s+(?:if\s+exists\s+)?(?P<dropped>{name}(?:\s*,\s*{name})*)",
+        re.I,
+    )
+
+    def key(raw: str) -> tuple[str, str]:
+        parts = [p.strip('"').lower() for p in re.findall(ident, raw)]
+        return (parts[0], parts[1]) if len(parts) > 1 else ("public", parts[0])
+
+    def rel_posix(p: Path) -> str:
+        try:
+            return p.relative_to(root).as_posix()
+        except ValueError:
+            return p.as_posix()
+
+    # Migrations apply in path order; within a file, statement order.
+    sql_files = sorted(
+        (p for p in files if p.suffix.lower() == ".sql"), key=rel_posix
+    )
+    for p in sql_files:
+        # mask_sql blanks comments and string contents (same length and
+        # newlines), so commented-out or quoted ENABLE statements and
+        # comment markers inside string literals cannot fool the scan.
+        text = mask_sql(texts.get(p, ""))[0]
+        rel = rel_posix(p)
+        for m in event.finditer(text):
+            if m.group("created"):
+                k = key(m.group("created"))
+                if k[0] == "public":
+                    lineno = text[: m.start()].count("\n") + 1
+                    created.setdefault(k, f"{rel}:{lineno}")
+            elif m.group("altered"):
+                k = key(m.group("altered"))
+                if m.group("action").lower() == "enable":
+                    enabled.add(k)
+                else:
+                    enabled.discard(k)
+            else:
+                # DROP TABLE [IF EXISTS] a, b, ... [CASCADE|RESTRICT]
+                for item in m.group("dropped").split(","):
+                    item = re.sub(r"\b(cascade|restrict)\b.*$", "", item, flags=re.I).strip()
+                    if re.fullmatch(name, item, re.I):
+                        k = key(item)
+                        created.pop(k, None)
+                        enabled.discard(k)
+    return [
+        f"{table} (created at {loc})"
+        for (schema, table), loc in sorted(created.items(), key=lambda kv: (kv[0][1], kv[0][0]))
+        if (schema, table) not in enabled
+    ]
 
 
 SQL_TOKEN = re.compile(
