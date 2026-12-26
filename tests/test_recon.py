@@ -107,6 +107,93 @@ def test_rls_gaps_flags_invoices_table(tmp_path):
     assert any(gap.startswith("invoices ") for gap in data["rls_gaps"])
 
 
+def rls(tmp_path, sources):
+    texts = {}
+    for name, text in sources.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        texts[path] = text
+    return recon.rls_gaps(tmp_path, list(texts), texts)
+
+
+@pytest.mark.parametrize("comment", [
+    "-- alter table public.orders enable row level security;\n",
+    "/* alter table public.orders enable row level security; */\n",
+    "select 'alter table public.orders enable row level security;';\n",
+])
+def test_rls_gaps_ignores_commented_or_quoted_enable(tmp_path, comment):
+    sql = "create table public.orders (id int);\n" + comment
+    assert rls(tmp_path, {"m.sql": sql}) == ["orders (created at m.sql:1)"]
+
+
+def test_rls_gaps_comment_markers_inside_strings_do_not_hide_enable(tmp_path):
+    sql = (
+        "create table public.orders (note text default '-- /*');\n"
+        "insert into public.orders values ('--');\n"
+        "alter table public.orders enable row level security;\n"
+    )
+    assert rls(tmp_path, {"m.sql": sql}) == []
+
+
+def test_rls_gaps_private_schema_enable_does_not_cover_public(tmp_path):
+    sql = (
+        "create table public.items (id int);\n"
+        "alter table private.items enable row level security;\n"
+    )
+    assert rls(tmp_path, {"m.sql": sql}) == ["items (created at m.sql:1)"]
+
+
+@pytest.mark.parametrize("create, enable", [
+    ("create table items (id int);", "alter table public.items enable row level security;"),
+    ("create table public.items (id int);", "alter table items enable row level security;"),
+    ('create table "public"."items" (id int);', 'alter table "public"."items" enable row level security;'),
+])
+def test_rls_gaps_unqualified_names_default_to_public(tmp_path, create, enable):
+    assert rls(tmp_path, {"m.sql": create + "\n" + enable + "\n"}) == []
+
+
+def test_rls_gaps_disable_after_enable_is_a_gap_again(tmp_path):
+    sources = {
+        "mig/002.sql": "alter table public.notes disable row level security;\n",
+        "mig/001.sql": (
+            "create table public.notes (id int);\n"
+            "alter table public.notes enable row level security;\n"
+        ),
+    }
+    assert rls(tmp_path, sources) == ["notes (created at mig/001.sql:1)"]
+
+
+def test_rls_gaps_enable_after_disable_clears_gap(tmp_path):
+    sql = (
+        "create table public.notes (id int);\n"
+        "alter table public.notes disable row level security;\n"
+        "alter table public.notes enable row level security;\n"
+    )
+    assert rls(tmp_path, {"m.sql": sql}) == []
+
+
+@pytest.mark.parametrize("drop", [
+    "drop table public.foo;",
+    "drop table if exists public.foo cascade;",
+    "drop table public.foo, public.bar;",
+])
+def test_rls_gaps_dropped_table_is_not_flagged(tmp_path, drop):
+    sql = "create table public.foo (id int);\ncreate table public.bar (id int);\n" + drop + "\n"
+    expected = [] if "bar" in drop else ["bar (created at m.sql:2)"]
+    assert rls(tmp_path, {"m.sql": sql}) == expected
+
+
+def test_rls_gaps_recreated_after_drop_is_flagged_at_new_location(tmp_path):
+    sql = (
+        "create table public.foo (id int);\n"
+        "alter table public.foo enable row level security;\n"
+        "drop table public.foo;\n"
+        "create table public.foo (id int);\n"
+    )
+    assert rls(tmp_path, {"m.sql": sql}) == ["foo (created at m.sql:4)"]
+
+
 # --- edge cases ------------------------------------------------------------
 
 def test_empty_folder(tmp_path):
